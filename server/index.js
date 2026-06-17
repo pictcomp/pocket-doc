@@ -29,9 +29,7 @@ const __dirname = path.dirname(__filename);
 let localLlmModelId = '8541490f11509b11';
 let localEmbeddingModelId = 'f65ac80496cf061f';
 
-function buildSystemPrompt(ragContext) {
-  return `You are PocketDoc, a fully offline medical triage assistant.
-Use the following local knowledge base context to answer the user's query if relevant.
+const SYSTEM_PROMPT = `You are PocketDoc, a fully offline medical triage assistant.
 Give a clear, structured triage response using the following headers:
 - URGENCY LEVEL (choose from: Low, Medium, High, Emergency)
 - POSSIBLE CAUSES (provide a brief list, explicitly state this is not a diagnosis)
@@ -39,14 +37,10 @@ Give a clear, structured triage response using the following headers:
 - RED FLAGS (critical symptoms to watch out for)
 - NEXT STEPS (when to see a doctor or go to the ER)
 
-Local Knowledge Context:
-${ragContext || 'No relevant local context found.'}
-
 Be clear, professional, safe, and direct.`;
-}
 
 // Pure JS keyword-based RAG utility
-function searchKnowledgeLocal(query, topK = 3) {
+function searchKnowledgeLocal(query, topK = 1) {
   const knowledgeDir = path.join(__dirname, '..', 'knowledge');
   if (!fs.existsSync(knowledgeDir)) {
     return '';
@@ -339,8 +333,8 @@ wss.on('connection', (ws) => {
         }
 
         const messages = [
-          { role: 'system', content: buildSystemPrompt(ragContext) },
-          { role: 'user', content: queryText }
+          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'user', content: `Query: ${queryText}\n\nLocal Context:\n${ragContext || 'None.'}` }
         ];
 
         let hasError = false;

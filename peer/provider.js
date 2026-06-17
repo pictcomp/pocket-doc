@@ -43,7 +43,7 @@ async function initModels() {
     }
   }
 
-  const modelConfig = { ctx_size: 2048 };
+  const modelConfig = { ctx_size: isMultimodal ? 4096 : 2048 };
   if (isMultimodal) {
     const projSrc = process.env.LLM_PROJ_SRC || MMPROJ_QWEN3VL_2B_MULTIMODAL_Q4_K;
     modelConfig.projectionModelSrc = projSrc;
