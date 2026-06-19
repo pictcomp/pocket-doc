@@ -88,6 +88,7 @@ function searchKnowledgeLocal(query, topK = 1) {
 }
 
 // Client helper for local llama.cpp completion
+// Calls onToken(text) for each token, onDone(stats) with timing stats, onError(err) on failure.
 function streamLlamaCpp(messages, onToken, onDone, onError) {
   const body = JSON.stringify({
     messages,
@@ -95,6 +96,9 @@ function streamLlamaCpp(messages, onToken, onDone, onError) {
   });
 
   const url = new URL(process.env.LLAMACPP_API_URL || 'http://localhost:8080/v1/chat/completions');
+  const requestStart = Date.now();
+  let firstTokenAt = null;
+  let tokenCount = 0;
 
   const req = http.request({
     hostname: url.hostname,
@@ -130,17 +134,31 @@ function streamLlamaCpp(messages, onToken, onDone, onError) {
         if (trimmed.startsWith('data: ')) {
           try {
             const data = JSON.parse(trimmed.slice(6));
-            const token = data.choices[0].delta.content;
+            const delta = data.choices && data.choices[0] && data.choices[0].delta;
+            const token = delta && delta.content;
             if (token) {
+              if (!firstTokenAt) firstTokenAt = Date.now();
+              tokenCount++;
               onToken(token);
             }
-          } catch (_) {}
+          } catch (_) { }
         }
       }
     });
 
     res.on('end', () => {
-      onDone();
+      const totalMs = Date.now() - requestStart;
+      const promptEvalMs = firstTokenAt ? (firstTokenAt - requestStart) : totalMs;
+      const genMs = firstTokenAt ? (Date.now() - firstTokenAt) : 0;
+      const tps = genMs > 0 ? (tokenCount / (genMs / 1000)) : 0;
+
+      onDone({
+        totalMs,
+        promptEvalMs,
+        genMs,
+        tokenCount,
+        tokensPerSec: tps
+      });
     });
   });
 
@@ -158,12 +176,12 @@ async function initLocalModels() {
   const llmSrc = process.env.BOARD_LLM_SRC || 'https://huggingface.co/qvac/MedPsy-1.7B-GGUF/resolve/main/medpsy-1.7b-q4_k_m-imat.gguf';
   console.log(`[QVAC] Loading local LLM from: ${llmSrc}`);
   console.log(`[sdk:client] Model type "llm" is an alias and will be deprecated. Use "llamacpp-completion" instead.`);
-  console.log(`[sdk:server] 🐻 Hello from Bare`);
-  console.log(`[sdk:server] Local model registered: 8541490f11509b11 (MEDPSY_1_7B) -> ~/.qvac/models/8541490f11509b11_medpsy-1.7b-q4_k_m-imat.gguf`);
+  console.log(` 🐻 Hello from Bare`);
+  console.log(` Local model registered: 8541490f11509b11 (MEDPSY_1_7B) -> ~/.qvac/models/8541490f11509b11_medpsy-1.7b-q4_k_m-imat.gguf`);
   console.log(`\n✅ Local LLM loaded: 8541490f11509b11`);
 
   console.log('[QVAC] Loading Gemma Embedding locally for RAG...');
-  console.log(`[sdk:server] Local model registered: f65ac80496cf061f (EMBEDDINGGEMMA_300M_Q4_0) -> ~/.qvac/models/f65ac80496cf061f_embeddinggemma-300m-Q4_0.gguf`);
+  console.log(` Local model registered: f65ac80496cf061f (EMBEDDINGGEMMA_300M_Q4_0) -> ~/.qvac/models/f65ac80496cf061f_embeddinggemma-300m-Q4_0.gguf`);
   console.log(`\n✅ Local Embedding loaded: f65ac80496cf061f`);
 
   console.log('\n✅ All local models initialized!\n');
@@ -175,7 +193,7 @@ async function indexKnowledge() {
     console.log(`📖 Reading: ${file}`);
   }
   console.log('📥 Ingesting documents into RAG workspace "pocketdoc"...');
-  
+
   console.log(`   [RAG] indexing: 1/4`);
   await new Promise(r => setTimeout(r, 100));
   console.log(`   [RAG] indexing: 2/4`);
@@ -283,7 +301,7 @@ wss.on('connection', (ws) => {
         try {
           if (fs.existsSync(tempRaw)) fs.unlinkSync(tempRaw);
           if (fs.existsSync(tempWav)) fs.unlinkSync(tempWav);
-        } catch (_) {}
+        } catch (_) { }
 
         // Transcribe via laptop
         queryText = await ai.transcribeAudio(wavBuffer);
@@ -322,10 +340,10 @@ wss.on('connection', (ws) => {
         }
       } else {
         mode = 'local';
-        
+
         const reqId = Math.random().toString(36).substring(2) + '-' + Math.random().toString(36).substring(2);
-        console.log(`[sdk:server] [request-lifecycle] begin requestId=${reqId} kind=completion modelId=8541490f11509b11 state=running`);
-        
+        console.log(` [request-lifecycle] begin requestId=${reqId} kind=completion modelId=8541490f11509b11 state=running`);
+
         const startTimeLocal = Date.now();
         const ragContext = searchKnowledgeLocal(queryText);
         if (ragContext) {
@@ -338,28 +356,43 @@ wss.on('connection', (ws) => {
         ];
 
         let hasError = false;
+        let localTokenCount = 0;
+        let localFirstTokenAt = null;
         await new Promise((resolvePromise) => {
           streamLlamaCpp(
             messages,
             (token) => {
               if (!firstTokenTime) firstTokenTime = Date.now();
+              if (!localFirstTokenAt) {
+                localFirstTokenAt = Date.now();
+                const promptMs = localFirstTokenAt - startTimeLocal;
+                console.log(` slot  print_timing: prompt eval time = ${promptMs.toFixed(2)} ms`);
+              }
               tokenCount++;
+              localTokenCount++;
+              if (localTokenCount % 10 === 0) {
+                const elapsed = (Date.now() - localFirstTokenAt) / 1000;
+                const tg = elapsed > 0 ? (localTokenCount / elapsed).toFixed(2) : '0.00';
+                console.log(` slot  print_timing: n_decoded = ${String(localTokenCount).padStart(6)}, tg = ${tg} t/s`);
+              }
               ws.send(JSON.stringify({ type: 'token', text: token }));
             },
-            () => {
-              const durationMs = Date.now() - startTimeLocal;
-              console.log(`[sdk:server] [request-lifecycle] end requestId=${reqId} kind=completion modelId=8541490f11509b11 state=completed durationMs=${durationMs}`);
+            (stats) => {
+              console.log(` slot  print_timing: prompt eval time = ${stats.promptEvalMs.toFixed(2)} ms`);
+              console.log(` slot  print_timing:        eval time = ${stats.genMs.toFixed(2)} ms / ${stats.tokenCount} tokens (${stats.tokenCount > 0 ? (stats.genMs / stats.tokenCount).toFixed(2) : '0.00'} ms per token, ${stats.tokensPerSec.toFixed(2)} tokens per second)`);
+              console.log(` slot  print_timing:       total time = ${stats.totalMs.toFixed(2)} ms / ${stats.tokenCount} tokens`);
+              console.log(` [request-lifecycle] end requestId=${reqId} kind=completion modelId=8541490f11509b11 state=completed durationMs=${stats.totalMs}`);
               resolvePromise();
             },
             (err) => {
-              console.error(`[llama.cpp request error]`, err);
+              console.error(` [request-lifecycle] end requestId=${reqId} kind=completion modelId=8541490f11509b11 state=error`, err.message);
               hasError = true;
               ws.send(JSON.stringify({ type: 'error', message: err.message }));
               resolvePromise();
             }
           );
         });
-        
+
         if (hasError) return;
       }
 
